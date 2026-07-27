@@ -1,0 +1,118 @@
+<!--
+    - Policies are applied in the order they appear.
+    - Position <base/> inside a section to inherit policies from the outer scope.
+    - Comments within policies are not preserved.
+-->
+<!--
+    事前にAPIMの Named values に以下を登録しておくこと:
+      - cosmos-container-name : SampleContainer
+      - cosmos-account-name   : mycosmos202607272212
+      - cosmos-master-key     : Cosmosのプライマリキー (Secretとして登録)
+-->
+<policies>
+    <inbound>
+        <base />
+
+        <!-- 固定パラメータ(毎回同じデータを取得) -->
+        <set-variable name="docId" value="***" />
+        <set-variable name="partitionKeyValue" value="***" />
+        <set-variable name="cosmosDb" value="SampleDB" />
+        <set-variable name="cosmosContainer" value="{{cosmos-container-name}}" />
+        <set-variable name="cosmosAccount" value="{{cosmos-account-name}}" />
+        <set-variable name="cosmosMasterKey" value="{{cosmos-master-key}}" />
+
+        <!-- resourceLink = dbs/{db}/colls/{coll}/docs/{id} -->
+        <set-variable name="resourceLink" value='@{
+            string db = (string)context.Variables["cosmosDb"];
+            string coll = (string)context.Variables["cosmosContainer"];
+            string id = (string)context.Variables["docId"];
+            return "dbs/" + db + "/colls/" + coll + "/docs/" + id;
+        }' />
+
+        <set-variable name="utcDate" value="@(DateTime.UtcNow.ToString("r"))" />
+
+        <!-- Cosmos DB master key 認証用の署名生成 -->
+        <set-variable name="authToken" value='@{
+            string verb = "GET";
+            string resourceType = "docs";
+            string resourceLink = (string)context.Variables["resourceLink"];
+            string date = (string)context.Variables["utcDate"];
+            string masterKey = (string)context.Variables["cosmosMasterKey"];
+
+            string payload =
+                verb.ToLowerInvariant() + "\n" +
+                resourceType.ToLowerInvariant() + "\n" +
+                resourceLink + "\n" +
+                date.ToLowerInvariant() + "\n" +
+                "" + "\n";
+
+            byte[] keyBytes = Convert.FromBase64String(masterKey);
+            using (var hmac = new System.Security.Cryptography.HMACSHA256(keyBytes))
+            {
+                byte[] hash = hmac.ComputeHash(System.Text.Encoding.UTF8.GetBytes(payload));
+                string signature = Convert.ToBase64String(hash);
+                string rawToken = "type=master&amp;ver=1.0&amp;sig=" + signature;
+                return Uri.EscapeDataString(rawToken);
+            }
+        }' />
+
+        <!-- 計測開始 -->
+        <set-variable name="cosmosStartTime" value="@(DateTime.UtcNow)" />
+
+        <send-request mode="new" response-variable-name="cosmosResponse" timeout="10" ignore-error="false">
+            <set-url><![CDATA[@{
+                string account = (string)context.Variables["cosmosAccount"];
+                string link = (string)context.Variables["resourceLink"];
+                return "https://" + account + ".documents.azure.com/" + link;
+            }]]></set-url>
+            <set-method>GET</set-method>
+            <set-header name="x-ms-date" exists-action="override">
+                <value>@((string)context.Variables["utcDate"])</value>
+            </set-header>
+            <set-header name="x-ms-version" exists-action="override">
+                <value>2018-12-31</value>
+            </set-header>
+            <set-header name="Authorization" exists-action="override">
+                <value>@((string)context.Variables["authToken"])</value>
+            </set-header>
+            <set-header name="x-ms-documentdb-partitionkey" exists-action="override">
+                <value><![CDATA[@{
+                    string pk = (string)context.Variables["partitionKeyValue"];
+                    return "[\"" + pk + "\"]";
+                }]]></value>
+            </set-header>
+        </send-request>
+
+        <!-- 計測終了・差分算出(ms) -->
+        <set-variable name="cosmosElapsedMs" value="@{
+            DateTime start = (DateTime)context.Variables["cosmosStartTime"];
+            return (DateTime.UtcNow - start).TotalMilliseconds;
+        }" />
+
+        <return-response>
+            <set-status code="200" reason="OK" />
+            <set-header name="Content-Type" exists-action="override">
+                <value>application/json</value>
+            </set-header>
+            <set-header name="X-Cosmos-Duration-Ms" exists-action="override">
+                <value>@(((double)context.Variables["cosmosElapsedMs"]).ToString("F3"))</value>
+            </set-header>
+            <set-body><![CDATA[@{
+                var cosmosResp = ((IResponse)context.Variables["cosmosResponse"]).Body.As<JObject>(preserveContent: false);
+                var result = new JObject();
+                result["data"] = cosmosResp;
+                result["cosmosDurationMs"] = (double)context.Variables["cosmosElapsedMs"];
+                return result.ToString();
+            }]]></set-body>
+        </return-response>
+    </inbound>
+    <backend>
+        <base />
+    </backend>
+    <outbound>
+        <base />
+    </outbound>
+    <on-error>
+        <base />
+    </on-error>
+</policies>
